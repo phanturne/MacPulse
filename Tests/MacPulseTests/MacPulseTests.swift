@@ -93,12 +93,12 @@ final class MacPulseTests: XCTestCase {
             dischargeRequested: false,
             topUpRequested: true
         )
-        XCTAssertEqual(toppedUp.action, .pauseCharging)
+        XCTAssertEqual(toppedUp.action, .enableCharging)
         XCTAssertTrue(toppedUp.shouldCancelTopUp)
 
-        // Stopping discharge above limit restores AC instead of continuing to discharge
-        let stoppedAboveLimit = ChargeGovernorPolicy.decideAction(
-            percentage: 95,
+        // Starting or waking above limit (or stopping discharge above limit) holds AC instead of discharging
+        let heldAboveLimit = ChargeGovernorPolicy.decideAction(
+            percentage: 100,
             isPluggedIn: true,
             limiterEnabled: true,
             limitPercent: 80,
@@ -106,7 +106,19 @@ final class MacPulseTests: XCTestCase {
             topUpRequested: false,
             holdACAboveLimit: true
         )
-        XCTAssertEqual(stoppedAboveLimit.action, .enableCharging)
+        XCTAssertEqual(heldAboveLimit.action, .enableCharging)
+
+        // Once at the limit, holdACAboveLimit does not prevent pausing
+        let atLimitWithHoldFlag = ChargeGovernorPolicy.decideAction(
+            percentage: 80,
+            isPluggedIn: true,
+            limiterEnabled: true,
+            limitPercent: 80,
+            dischargeRequested: false,
+            topUpRequested: false,
+            holdACAboveLimit: true
+        )
+        XCTAssertEqual(atLimitWithHoldFlag.action, .pauseCharging)
     }
 
     func testSafeCacheEntryProtection() {

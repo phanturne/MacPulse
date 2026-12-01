@@ -70,8 +70,8 @@ struct ChargeGovernorPolicy: Sendable {
 
         if topUpRequested {
             if percentage >= 100 {
-                // Reached 100% — end Top Up and hold
-                return (.pauseCharging, true, true)
+                // Reached 100% — end Top Up and hold on AC (avoid CHIE=08 forced discharge)
+                return (.enableCharging, true, true)
             }
             return (.enableCharging, true, false)
         }

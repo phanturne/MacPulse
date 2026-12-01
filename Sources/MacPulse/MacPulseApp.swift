@@ -70,7 +70,7 @@ final class AppState {
     }
     var dischargeRequested = false
     var topUpRequested = false
-    @ObservationIgnored private var holdACAboveLimit = false
+    @ObservationIgnored private var holdACAboveLimit = true
 
     // Preferences
     var useFahrenheit: Bool {
@@ -302,7 +302,11 @@ final class AppState {
         let ws = NSWorkspace.shared.notificationCenter
         ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
-                self?.refreshBatteryAndGovern(forceApply: true)
+                guard let self else { return }
+                if !self.dischargeRequested {
+                    self.holdACAboveLimit = true
+                }
+                self.refreshBatteryAndGovern(forceApply: true)
             }
         }
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
@@ -367,6 +371,9 @@ final class AppState {
         }
         if decision.shouldCancelTopUp && topUpRequested {
             topUpRequested = false
+            if battery.percentage > chargeLimitPercent {
+                holdACAboveLimit = true
+            }
         }
 
         guard decision.action != .none else { return }
@@ -393,12 +400,17 @@ final class AppState {
         if !enabled {
             dischargeRequested = false
             topUpRequested = false
+        } else if battery.percentage > chargeLimitPercent {
+            holdACAboveLimit = true
         }
         evaluateChargeGovernor(forceApply: true)
     }
 
     func setChargeLimit(_ limit: Int) {
         chargeLimitPercent = min(100, max(50, limit))
+        if battery.percentage > chargeLimitPercent && !dischargeRequested {
+            holdACAboveLimit = true
+        }
         evaluateChargeGovernor(forceApply: true)
     }
 
