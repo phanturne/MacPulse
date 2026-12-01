@@ -535,8 +535,8 @@ private struct PopoverHeightKey: PreferenceKey {
 
 private struct PopoverWindowResizer: NSViewRepresentable {
     let targetHeight: CGFloat
-    let onWindowBecomeKey: () -> Void
-    let onWindowResignKey: () -> Void
+    let onWindowBecomeKey: @MainActor @Sendable () -> Void
+    let onWindowResignKey: @MainActor @Sendable () -> Void
 
     final class Coordinator {
         var lastAppliedHeight: CGFloat = 0
@@ -567,12 +567,14 @@ private struct PopoverWindowResizer: NSViewRepresentable {
             if let b = coord.becomeObserver { NotificationCenter.default.removeObserver(b) }
             if let r = coord.resignObserver { NotificationCenter.default.removeObserver(r) }
             coord.observedWindow = win
+            let become = onWindowBecomeKey
+            let resign = onWindowResignKey
             coord.becomeObserver = NotificationCenter.default.addObserver(
                 forName: NSWindow.didBecomeKeyNotification, object: win, queue: .main
-            ) { _ in onWindowBecomeKey() }
+            ) { _ in MainActor.assumeIsolated { become() } }
             coord.resignObserver = NotificationCenter.default.addObserver(
                 forName: NSWindow.didResignKeyNotification, object: win, queue: .main
-            ) { _ in onWindowResignKey() }
+            ) { _ in MainActor.assumeIsolated { resign() } }
         }
 
         guard desiredHeight > 40, abs(coord.lastAppliedHeight - desiredHeight) > 1.0 else { return }
