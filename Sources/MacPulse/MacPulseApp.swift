@@ -1,0 +1,692 @@
+import AppKit
+import IOKit.ps
+import Observation
+import ServiceManagement
+import SwiftUI
+
+enum PopoverRoute: Equatable {
+    case overview
+    case cpu
+    case battery
+    case storage
+    case memory
+    case network
+    case junkCleaner
+    case settings
+}
+
+enum MenuBarStyle: String, CaseIterable {
+    case iconOnly
+    case minimalDot
+}
+
+// MARK: - Power Source RunLoop Callback (Zero-Wakeup Battery Governor)
+
+private func powerSourceChangedCallback(_ context: UnsafeMutableRawPointer?) {
+    guard let context else { return }
+    let state = Unmanaged<AppState>.fromOpaque(context).takeUnretainedValue()
+    Task { @MainActor in
+        state.refreshBatteryAndGovern(forceApply: false)
+    }
+}
+
+@Observable
+@MainActor
+final class AppState {
+    // Navigation
+    var activeRoute: PopoverRoute = .overview
+
+    // Telemetry snapshots
+    var cpu: CPUSnapshot = .empty
+    var memory: MemorySnapshot = .empty
+    var network: NetworkSnapshot = .empty
+    var battery: BatterySnapshot = .empty
+    var storage: StorageSnapshot = .empty
+    var bluetoothDevices: [BluetoothDeviceItem] = []
+    var topCPUConsumers: [ProcessConsumer] = []
+    var topMemoryConsumers: [ProcessConsumer] = []
+
+    // Actions & async states
+    var isTestingSpeed = false
+    var speedTestResult: SpeedTestResult?
+    var isPurgingMemory = false
+
+    // Junk Cleaner
+    var junkCategories: [JunkCategory] = []
+    var isScanningJunk = false
+    var isCleaningJunk = false
+    var lastFreedBytes: UInt64?
+
+    // Battery Charge Limiter
+    var helperInstalled = false
+    var isInstallingHelper = false
+    var helperInstallError: String?
+    var smcLastError: String?
+    var limiterEnabled: Bool {
+        didSet { UserDefaults.standard.set(limiterEnabled, forKey: "limiterEnabled") }
+    }
+    var chargeLimitPercent: Int {
+        didSet { UserDefaults.standard.set(chargeLimitPercent, forKey: "chargeLimitPercent") }
+    }
+    var dischargeRequested = false
+    var topUpRequested = false
+    @ObservationIgnored private var holdACAboveLimit = false
+
+    // Preferences
+    var useFahrenheit: Bool {
+        didSet { UserDefaults.standard.set(useFahrenheit, forKey: "useFahrenheit") }
+    }
+    var menuBarStyle: MenuBarStyle {
+        didSet { UserDefaults.standard.set(menuBarStyle.rawValue, forKey: "menuBarStyle") }
+    }
+    var launchAtLogin: Bool = false
+
+    // Internal services & synchronization (ignored by @Observable)
+    @ObservationIgnored private let telemetry = SystemTelemetryCollector()
+    @ObservationIgnored private let batteryService = BatteryService()
+    @ObservationIgnored private let storageService = StorageCleanerService()
+    @ObservationIgnored private let telemetryQueue = DispatchQueue(label: "com.macpulse.telemetry", qos: .utility)
+
+    @ObservationIgnored private var popoverTimer: Timer?
+    @ObservationIgnored private var powerSourceRunLoopSource: CFRunLoopSource?
+    @ObservationIgnored private var lastAppliedSMCAction: SMCAction?
+    @ObservationIgnored private var isPopoverOpen = false
+    @ObservationIgnored private var isRefreshingTelemetry = false
+    @ObservationIgnored private var lastStorageBreakdownAt: Date?
+    @ObservationIgnored private var isRefreshingStorageBreakdown = false
+    @ObservationIgnored private var hasRestoredOnQuit = false
+
+    var totalReclaimableJunkBytes: UInt64 {
+        junkCategories.reduce(0) { $0 + $1.bytes }
+    }
+
+    var selectedJunkBytes: UInt64 {
+        junkCategories.filter(\.isSelected).reduce(0) { $0 + $1.bytes }
+    }
+
+    init() {
+        let defaults = UserDefaults.standard
+        self.limiterEnabled = defaults.object(forKey: "limiterEnabled") as? Bool ?? true
+        let savedLimit = defaults.integer(forKey: "chargeLimitPercent")
+        self.chargeLimitPercent = (50...100).contains(savedLimit) ? savedLimit : 80
+        self.useFahrenheit = defaults.object(forKey: "useFahrenheit") as? Bool ?? true
+        self.menuBarStyle = MenuBarStyle(rawValue: defaults.string(forKey: "menuBarStyle") ?? "") ?? .iconOnly
+        self.launchAtLogin = SMAppService.mainApp.status == .enabled
+
+        // Chain initial battery governance after helper check so startup never races
+        refreshHelperStatus(governAfter: true)
+        registerPowerSourceObserver()
+        registerSystemNotifications()
+    }
+
+    // MARK: - Navigation & Native Admin Helper Setup
+
+    func navigate(to route: PopoverRoute) {
+        withAnimation(.easeOut(duration: 0.16)) {
+            activeRoute = route
+        }
+        switch route {
+        case .cpu, .memory, .network, .battery, .overview:
+            refreshFastTelemetry(forceImmediate: true)
+        case .storage:
+            refreshStorageBreakdownIfNeeded(force: false)
+        case .junkCleaner, .settings:
+            break
+        }
+    }
+
+    func installHelperWithAdminPrompt() {
+        guard !isInstallingHelper else { return }
+        isInstallingHelper = true
+        helperInstallError = nil
+
+        let scriptPath: String
+        if let resPath = Bundle.main.resourcePath,
+           FileManager.default.fileExists(atPath: "\(resPath)/install-helper.sh") {
+            scriptPath = "\(resPath)/install-helper.sh"
+        } else {
+            scriptPath = "/Users/krding/Projects/MacPulse/Scripts/install-helper.sh"
+        }
+
+        let currentUser = NSUserName()
+        let appleScript = "do shell script \"SUDO_USER=\(currentUser) bash '\(scriptPath)'\" with administrator privileges"
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            proc.arguments = ["-e", appleScript]
+            let errPipe = Pipe()
+            proc.standardError = errPipe
+            proc.standardOutput = FileHandle.nullDevice
+            do {
+                try proc.run()
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                proc.waitUntilExit()
+                let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.isInstallingHelper = false
+                    if proc.terminationStatus == 0 {
+                        self.refreshHelperStatus(governAfter: true)
+                    } else if let errText, !errText.contains("User canceled") {
+                        self.helperInstallError = errText
+                    }
+                }
+            } catch {
+                Task { @MainActor [weak self] in
+                    self?.isInstallingHelper = false
+                    self?.helperInstallError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    func openFullDiskAccessSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    // MARK: - Popover Lifecycle (Zero-Waste Polling)
+
+    func popoverOpened() {
+        guard !isPopoverOpen else { return }
+        isPopoverOpen = true
+        refreshVolumeCapacityInstant()
+        refreshFastTelemetry(forceImmediate: true)
+
+        popoverTimer?.invalidate()
+        let timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.refreshFastTelemetry(forceImmediate: false)
+            }
+        }
+        // Allow macOS timer coalescing to save battery on Apple Silicon
+        timer.tolerance = 0.4
+        popoverTimer = timer
+    }
+
+    func popoverClosed() {
+        guard isPopoverOpen else { return }
+        isPopoverOpen = false
+        popoverTimer?.invalidate()
+        popoverTimer = nil
+        activeRoute = .overview
+    }
+
+    private func refreshFastTelemetry(forceImmediate: Bool) {
+        let route = activeRoute
+        // Skip polling entirely on static utility routes
+        if !forceImmediate && (route == .settings || route == .junkCleaner || route == .storage) {
+            return
+        }
+        guard !isRefreshingTelemetry else { return }
+        isRefreshingTelemetry = true
+
+        let telemetryRef = telemetry
+        let batService = batteryService
+
+        telemetryQueue.async { [weak self] in
+            let needCPU = (route == .overview || route == .cpu)
+            let needMem = (route == .overview || route == .memory)
+            let needNet = (route == .overview || route == .network)
+            let needBat = (route == .overview || route == .battery)
+            let needBT = (route == .overview)
+
+            let cpuSnap = needCPU ? telemetryRef.collectCPU() : nil
+            let memSnap = needMem ? telemetryRef.collectMemory() : nil
+            let netSnap = needNet ? telemetryRef.collectNetwork(includeRSSI: route == .network) : nil
+            let batSnap = needBat ? batService.readBattery() : nil
+            let bt = needBT ? telemetryRef.collectBluetoothDevices(forceRefresh: forceImmediate) : nil
+            let topCPU = (route == .cpu) ? telemetryRef.collectTopConsumers(sortByCPU: true) : nil
+            let topMem = (route == .memory) ? telemetryRef.collectTopConsumers(sortByCPU: false) : nil
+
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isRefreshingTelemetry = false
+                guard self.isPopoverOpen else { return }
+
+                if let cpuSnap, self.cpu != cpuSnap { self.cpu = cpuSnap }
+                if let memSnap, self.memory != memSnap { self.memory = memSnap }
+                if let netSnap, self.network != netSnap { self.network = netSnap }
+                if let batSnap, self.battery != batSnap {
+                    self.battery = batSnap
+                    self.evaluateChargeGovernor(forceApply: false)
+                }
+                if let bt, self.bluetoothDevices != bt { self.bluetoothDevices = bt }
+                if let topCPU, self.topCPUConsumers != topCPU { self.topCPUConsumers = topCPU }
+                if let topMem, self.topMemoryConsumers != topMem { self.topMemoryConsumers = topMem }
+            }
+        }
+    }
+
+    private func refreshVolumeCapacityInstant() {
+        let updated = storageService.collectVolumeCapacity(preserving: storage)
+        if storage != updated {
+            storage = updated
+        }
+    }
+
+    func refreshStorageBreakdownIfNeeded(force: Bool) {
+        if !force, let last = lastStorageBreakdownAt, Date().timeIntervalSince(last) < 300, storage.hasBreakdown {
+            refreshVolumeCapacityInstant()
+            return
+        }
+        guard !isRefreshingStorageBreakdown else { return }
+        isRefreshingStorageBreakdown = true
+        let svc = storageService
+        telemetryQueue.async { [weak self] in
+            let snap = svc.collectStorageOverview()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isRefreshingStorageBreakdown = false
+                self.lastStorageBreakdownAt = Date()
+                if self.storage != snap {
+                    self.storage = snap
+                }
+            }
+        }
+    }
+
+    // MARK: - Event-Driven Battery Governor (Zero Idle Timer Wakeups)
+
+    private func registerPowerSourceObserver() {
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        if let source = IOPSNotificationCreateRunLoopSource(powerSourceChangedCallback, context)?.takeRetainedValue() {
+            powerSourceRunLoopSource = source
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        }
+    }
+
+    private func registerSystemNotifications() {
+        let ws = NSWorkspace.shared.notificationCenter
+        ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                self?.refreshBatteryAndGovern(forceApply: true)
+            }
+        }
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.restoreChargingOnQuitIfNeeded()
+            }
+        }
+    }
+
+    private func restoreChargingOnQuitIfNeeded() {
+        guard !hasRestoredOnQuit, helperInstalled else { return }
+        hasRestoredOnQuit = true
+        if lastAppliedSMCAction != .enableCharging {
+            _ = batteryService.applySMCAction(.enableCharging)
+            lastAppliedSMCAction = .enableCharging
+        }
+    }
+
+    func refreshHelperStatus(governAfter: Bool = false) {
+        let svc = batteryService
+        telemetryQueue.async { [weak self] in
+            let ok = svc.isHelperInstalled()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.helperInstalled = ok
+                if governAfter {
+                    self.refreshBatteryAndGovern(forceApply: true)
+                }
+            }
+        }
+    }
+
+    func refreshBatteryAndGovern(forceApply: Bool) {
+        let svc = batteryService
+        telemetryQueue.async { [weak self] in
+            let snap = svc.readBattery()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.battery != snap { self.battery = snap }
+                self.evaluateChargeGovernor(forceApply: forceApply)
+            }
+        }
+    }
+
+    private func evaluateChargeGovernor(forceApply: Bool) {
+        guard helperInstalled else { return }
+        if battery.percentage <= chargeLimitPercent {
+            holdACAboveLimit = false
+        }
+        let decision = ChargeGovernorPolicy.decideAction(
+            percentage: battery.percentage,
+            isPluggedIn: battery.isPluggedIn,
+            limiterEnabled: limiterEnabled,
+            limitPercent: chargeLimitPercent,
+            dischargeRequested: dischargeRequested,
+            topUpRequested: topUpRequested,
+            holdACAboveLimit: holdACAboveLimit
+        )
+
+        if decision.shouldCancelDischarge && dischargeRequested {
+            dischargeRequested = false
+        }
+        if decision.shouldCancelTopUp && topUpRequested {
+            topUpRequested = false
+        }
+
+        guard decision.action != .none else { return }
+        if !forceApply && decision.action == lastAppliedSMCAction { return }
+
+        lastAppliedSMCAction = decision.action
+        let svc = batteryService
+        let action = decision.action
+        telemetryQueue.async { [weak self] in
+            let res = svc.applySMCAction(action)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.smcLastError = res.ok ? nil : res.error
+                if !res.ok {
+                    // Allow retry on next user click if write failed
+                    self.lastAppliedSMCAction = nil
+                }
+            }
+        }
+    }
+
+    func setLimiterEnabled(_ enabled: Bool) {
+        limiterEnabled = enabled
+        if !enabled {
+            dischargeRequested = false
+            topUpRequested = false
+        }
+        evaluateChargeGovernor(forceApply: true)
+    }
+
+    func setChargeLimit(_ limit: Int) {
+        chargeLimitPercent = min(100, max(50, limit))
+        evaluateChargeGovernor(forceApply: true)
+    }
+
+    func toggleDischarge() {
+        dischargeRequested.toggle()
+        if dischargeRequested {
+            topUpRequested = false
+            holdACAboveLimit = false
+        } else if battery.percentage > chargeLimitPercent {
+            // Restore AC immediately instead of immediately re-engaging CHIE=08 above limit
+            holdACAboveLimit = true
+        }
+        evaluateChargeGovernor(forceApply: true)
+    }
+
+    func toggleTopUp() {
+        topUpRequested.toggle()
+        if topUpRequested {
+            dischargeRequested = false
+            holdACAboveLimit = false
+        }
+        evaluateChargeGovernor(forceApply: true)
+    }
+
+    // MARK: - Actions (Speed Test, Memory Purge, Junk Cleaner, Process Quit)
+
+    func runSpeedTest() {
+        guard !isTestingSpeed else { return }
+        isTestingSpeed = true
+        let tel = telemetry
+        Task {
+            defer { isTestingSpeed = false }
+            if let res = try? await tel.runSpeedTest() {
+                speedTestResult = res
+            }
+        }
+    }
+
+    func purgeMemory() {
+        guard !isPurgingMemory, helperInstalled else { return }
+        isPurgingMemory = true
+        let svc = batteryService
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            _ = svc.runMemoryPurge()
+            Task { @MainActor [weak self] in
+                self?.isPurgingMemory = false
+                self?.refreshFastTelemetry(forceImmediate: true)
+            }
+        }
+    }
+
+    func quitProcess(_ proc: ProcessConsumer) {
+        if let app = NSRunningApplication(processIdentifier: proc.id) {
+            app.terminate()
+        } else {
+            kill(proc.id, SIGTERM)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            self?.refreshFastTelemetry(forceImmediate: true)
+        }
+    }
+
+    func scanJunk() {
+        guard !isScanningJunk else { return }
+        isScanningJunk = true
+        lastFreedBytes = nil
+        let svc = storageService
+        telemetryQueue.async { [weak self] in
+            let cats = svc.scanJunkCategories()
+            Task { @MainActor [weak self] in
+                self?.junkCategories = cats
+                self?.isScanningJunk = false
+            }
+        }
+    }
+
+    func cleanSelectedJunk() {
+        guard !isCleaningJunk else { return }
+        isCleaningJunk = true
+        let selected = junkCategories
+        let svc = storageService
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let freed = svc.cleanCategories(selected)
+            let updated = svc.scanJunkCategories()
+            Task { @MainActor [weak self] in
+                self?.lastFreedBytes = freed
+                self?.junkCategories = updated
+                self?.isCleaningJunk = false
+                self?.lastStorageBreakdownAt = nil
+                self?.refreshVolumeCapacityInstant()
+            }
+        }
+    }
+
+    func emptyTrash() {
+        let svc = storageService
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            _ = svc.emptyTrash()
+            Task { @MainActor [weak self] in
+                self?.lastStorageBreakdownAt = nil
+                self?.refreshStorageBreakdownIfNeeded(force: true)
+            }
+        }
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            launchAtLogin = SMAppService.mainApp.status == .enabled
+        } catch {
+            launchAtLogin = SMAppService.mainApp.status == .enabled
+        }
+    }
+
+    func quitApp() {
+        restoreChargingOnQuitIfNeeded()
+        NSApplication.shared.terminate(nil)
+    }
+}
+
+// MARK: - Native NSPanel Height Resizer & Window Lifecycle Observer
+
+private struct PopoverHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 { value = next }
+    }
+}
+
+private struct PopoverWindowResizer: NSViewRepresentable {
+    let targetHeight: CGFloat
+    let onWindowBecomeKey: () -> Void
+    let onWindowResignKey: () -> Void
+
+    final class Coordinator {
+        var lastAppliedHeight: CGFloat = 0
+        weak var observedWindow: NSWindow?
+        var becomeObserver: NSObjectProtocol?
+        var resignObserver: NSObjectProtocol?
+
+        deinit {
+            if let b = becomeObserver { NotificationCenter.default.removeObserver(b) }
+            if let r = resignObserver { NotificationCenter.default.removeObserver(r) }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSView {
+        let v = NSView(frame: .zero)
+        v.translatesAutoresizingMaskIntoConstraints = false
+        return v
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        let desiredHeight = ceil(targetHeight)
+        let coord = context.coordinator
+
+        // Attach window key-state observers once per NSPanel so popoverClosed() never leaks the timer
+        if let win = nsView.window, coord.observedWindow !== win {
+            if let b = coord.becomeObserver { NotificationCenter.default.removeObserver(b) }
+            if let r = coord.resignObserver { NotificationCenter.default.removeObserver(r) }
+            coord.observedWindow = win
+            coord.becomeObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didBecomeKeyNotification, object: win, queue: .main
+            ) { _ in onWindowBecomeKey() }
+            coord.resignObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didResignKeyNotification, object: win, queue: .main
+            ) { _ in onWindowResignKey() }
+        }
+
+        guard desiredHeight > 40, abs(coord.lastAppliedHeight - desiredHeight) > 1.0 else { return }
+        coord.lastAppliedHeight = desiredHeight
+
+        DispatchQueue.main.async {
+            guard let window = nsView.window else { return }
+            let currentFrame = window.frame
+            guard abs(currentFrame.height - desiredHeight) > 1.0 else { return }
+            let topY = currentFrame.maxY
+            let newFrame = NSRect(
+                x: currentFrame.origin.x,
+                y: topY - desiredHeight,
+                width: PulseTheme.popoverWidth,
+                height: desiredHeight
+            )
+            window.setFrame(newFrame, display: true, animate: false)
+        }
+    }
+}
+
+// MARK: - Root Popover Container
+
+struct PopoverRootView: View {
+    let state: AppState
+    @State private var contentHeight: CGFloat = 340
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Group {
+                switch state.activeRoute {
+                case .overview:
+                    OverviewView(state: state)
+                case .cpu:
+                    CPUDetailView(state: state)
+                case .battery:
+                    BatteryDetailView(state: state)
+                case .storage:
+                    StorageDetailView(state: state)
+                case .memory:
+                    MemoryDetailView(state: state)
+                case .network:
+                    NetworkDetailView(state: state)
+                case .junkCleaner:
+                    JunkCleanerView(state: state)
+                case .settings:
+                    SettingsView(state: state)
+                }
+            }
+            .padding(14)
+        }
+        .frame(width: PulseTheme.popoverWidth)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(
+            GeometryReader { geo in
+                Color.clear.preference(key: PopoverHeightKey.self, value: geo.size.height)
+            }
+        )
+        .onPreferenceChange(PopoverHeightKey.self) { h in
+            if h > 40, abs(contentHeight - h) > 0.5 {
+                contentHeight = h
+            }
+        }
+        .background(
+            PopoverWindowResizer(
+                targetHeight: contentHeight,
+                onWindowBecomeKey: { state.popoverOpened() },
+                onWindowResignKey: { state.popoverClosed() }
+            )
+        )
+        .background(
+            ZStack {
+                LinearGradient(
+                    colors: [PulseTheme.bgTop, PulseTheme.bgMid, PulseTheme.bgBottom],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                RadialGradient(
+                    colors: [PulseTheme.purple.opacity(0.14), Color.clear],
+                    center: .topTrailing,
+                    startRadius: 10,
+                    endRadius: 240
+                )
+            }
+        )
+        .preferredColorScheme(.dark)
+        .onAppear { state.popoverOpened() }
+        .onDisappear { state.popoverClosed() }
+    }
+}
+
+// MARK: - App Entry Point
+
+@main
+struct MacPulseApp: App {
+    @State private var state = AppState()
+
+    var body: some Scene {
+        MenuBarExtra {
+            PopoverRootView(state: state)
+        } label: {
+            menuBarLabel
+        }
+        .menuBarExtraStyle(.window)
+    }
+
+    @ViewBuilder
+    private var menuBarLabel: some View {
+        switch state.menuBarStyle {
+        case .iconOnly:
+            Image(systemName: state.dischargeRequested ? "bolt.slash.circle.fill" : "waveform.path.ecg")
+        case .minimalDot:
+            Image(systemName: "circle.fill")
+                .font(.system(size: 7))
+        }
+    }
+}
